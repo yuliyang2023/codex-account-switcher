@@ -11,6 +11,8 @@ import base64
 import binascii
 import datetime as datetime_module
 import fcntl
+import getpass
+import http.client
 import json
 import os
 import re
@@ -21,12 +23,17 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 
 DEFAULT_SLOTS = ("1", "2")
 AUTH_FILE = "auth.json"
+PROXY_URL_FIELD = "cxs_proxy_base_url"
+PROXY_CATALOG_FILE = "proxy-models.json"
+CODEX_MODEL_IDENTITY = re.compile(r"(?m)^(You are Codex), an agent based on GPT-[\w]+(?:[.-][\w]+)*(?=\.)")
 CONFIG_FILE = "config.toml"
 STATE_FILE = "state.json"
 STORE_LINE = 'cli_auth_credentials_store = "file"'
@@ -261,6 +268,110 @@ def login(root: Path, account_slot: str, device_auth: bool) -> int:
         raise SwitcherError("启动 codex login 失败：%s" % exc) from exc
 
 
+def proxy_base_url(value: str) -> str:
+    try:
+        if any(character.isspace() or ord(character) < 32 for character in value):
+            raise ValueError
+        url = urlsplit(value)
+        if (url.scheme not in ("http", "https") or not url.hostname
+                or url.username is not None or url.query or url.fragment):
+            raise ValueError
+        _ = url.port
+    except ValueError as exc:
+        raise SwitcherError("请输入有效的 HTTP 或 HTTPS API 地址，且地址中不要包含凭据、查询参数或片段。") from exc
+    return urlunsplit((url.scheme, url.netloc, url.path.rstrip("/") or "/v1", "", ""))
+
+
+def login_proxy(root: Path, account_slot: str, base_url: str) -> int:
+    address = proxy_base_url(base_url)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            key = (getpass.getpass("API Key: ") if sys.stdin.isatty() else sys.stdin.read()).strip()
+    except (EOFError, getpass.GetPassWarning) as exc:
+        raise SwitcherError("请通过可隐藏输入的终端或标准输入提供 API Key。") from exc
+    if not key or any(character.isspace() or ord(character) < 33 or ord(character) > 126
+                      for character in key):
+        raise SwitcherError("请输入有效的 API Key。")
+    credential = {"OPENAI_API_KEY": key, PROXY_URL_FIELD: address}
+    home = account_home(root, account_slot)
+    ensure_config(home)
+    write_atomic(home / AUTH_FILE, json.dumps(credential) + "\n")
+    print("已保存账号 %s 的 API 配置。" % account_slot)
+    return 0
+
+
+def bundled_model_instructions() -> str:
+    with tempfile.TemporaryDirectory(prefix="cxs-catalog-") as directory:
+        env = codex_env(Path(directory))
+        for name in ("CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"):
+            env.pop(name, None)
+        try:
+            result = subprocess.run([codex_binary(), "debug", "models"], cwd=directory, env=env,
+                                    capture_output=True, text=True, check=True, timeout=15)
+            return json.loads(result.stdout)["models"][0]["base_instructions"]
+        except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
+            raise SwitcherError("无法从本机 Codex 读取模型指令模板。") from exc
+
+
+def refresh_proxy_catalog(root: Path, account_slot: str) -> int:
+    home = account_home(root, account_slot)
+    credential = home / AUTH_FILE
+    original_auth = auth_text(credential)
+    auth = json.loads(original_auth)
+    address = auth.get(PROXY_URL_FIELD)
+    key = auth.get("OPENAI_API_KEY")
+    if not isinstance(address, str) or not isinstance(key, str) or not key:
+        raise SwitcherError("只有配置了代理地址和 API Key 的槽位可以刷新模型。")
+
+    url = urlsplit(proxy_base_url(address))
+    connection_type = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    connection = connection_type(url.hostname, url.port, timeout=10)
+    try:
+        connection.request("GET", url.path + "/models", headers={"Authorization": "Bearer " + key})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise SwitcherError("读取代理模型失败（HTTP %d）。" % response.status)
+        payload = json.loads(response.read(2 * 1024 * 1024))
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise SwitcherError("无法读取代理的 /models 响应。") from exc
+    finally:
+        connection.close()
+
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        raise SwitcherError("代理的 /models 没有返回 OpenAI 兼容的模型列表。")
+    model_ids = list(dict.fromkeys(entry["id"] for entry in entries
+                                   if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+                                   and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", entry["id"])))
+    if not model_ids:
+        raise SwitcherError("代理没有返回可用的模型 ID。")
+
+    # A standard /models response advertises IDs without Codex capability metadata.
+    instructions = CODEX_MODEL_IDENTITY.sub(r"\1, a coding agent", bundled_model_instructions(), count=1)
+    models = [{
+        "slug": model_id,
+        "display_name": model_id,
+        "visibility": "list",
+        "supported_in_api": True,
+        "priority": index,
+        "supported_reasoning_levels": [],
+        "shell_type": "unified_exec",
+        "support_verbosity": False,
+        "supports_reasoning_summary_parameter": False,
+        "include_apps_usage_instructions": False,
+        "base_instructions": instructions,
+        "truncation_policy": {"mode": "bytes", "limit": 10000},
+        "experimental_supported_tools": [],
+        "input_modalities": ["text"],
+    } for index, model_id in enumerate(model_ids)]
+    if auth_text(credential) != original_auth:
+        raise SwitcherError("刷新期间槽位凭据已更改，请重新读取模型。")
+    write_atomic(home / PROXY_CATALOG_FILE, json.dumps({"models": models}, indent=2) + "\n")
+    print("已刷新账号 %s 的代理模型目录（%d 个）。" % (account_slot, len(models)))
+    return 0
+
+
 def import_account(root: Path, account_slot: str, source: Path, confirmed: bool) -> None:
     if not confirmed:
         raise SwitcherError("导入会复制本地登录凭据，请加 --yes 确认。")
@@ -360,6 +471,13 @@ def query_quota(root: Path, account_slot: str) -> Dict[str, Any]:
     """读取当前 Codex CLI app-server 的 rate-limit snapshot。"""
     home = account_home(root, account_slot)
     identity = {"slot": account_slot, "email": account_email(home)}
+    credential = home / AUTH_FILE
+    if credential.exists():
+        try:
+            if json.loads(auth_text(credential)).get(PROXY_URL_FIELD):
+                return {**identity, "error": "CLIProxyAPI 槽位不提供 ChatGPT 订阅额度。"}
+        except SwitcherError as exc:
+            return {**identity, "error": str(exc)}
     process = None
     try:
         process = subprocess.Popen(
@@ -525,6 +643,15 @@ def run_codex(root: Path, arguments: List[str]) -> int:
     credential = account_home(root, selected) / AUTH_FILE
     # Validate everything before replacing the shared runtime credentials.
     text = auth_text(credential)
+    account_auth = json.loads(text)
+    address = None
+    if PROXY_URL_FIELD in account_auth:
+        value = account_auth[PROXY_URL_FIELD]
+        key = account_auth.get("OPENAI_API_KEY")
+        if not isinstance(value, str) or not isinstance(key, str) or not key:
+            raise SwitcherError("API 槽位的凭据不完整，请重新登录。")
+        address = proxy_base_url(value)
+        text = json.dumps({"OPENAI_API_KEY": key}) + "\n"
     executable = codex_binary()
     shared = session_home(root)
     private_dir(shared)
@@ -538,10 +665,20 @@ def run_codex(root: Path, arguments: List[str]) -> int:
             raise SwitcherError("已有切换工具启动的 Codex 正在运行；请先退出该进程。") from exc
         runtime_auth = shared / AUTH_FILE
         backup = shared / "auth.before-switcher.json"
-        if runtime_auth.exists() and not backup.exists():
-            write_atomic(backup, runtime_auth.read_text(encoding="utf-8"))
-        write_atomic(runtime_auth, text)
+        previous_auth = runtime_auth.read_text(encoding="utf-8") if runtime_auth.exists() else None
+        if previous_auth is not None and not backup.exists():
+            write_atomic(backup, previous_auth)
         command = [executable, "-c", 'cli_auth_credentials_store="file"']
+        if address is not None:
+            # Keep the built-in provider ID so accounts can resume the same threads.
+            command.extend(["-c", 'model_provider="openai"', "-c",
+                            "openai_base_url=" + json.dumps(address, ensure_ascii=False)])
+            catalog = credential.with_name(PROXY_CATALOG_FILE)
+            if catalog.is_file() and catalog.stat().st_mtime_ns >= credential.stat().st_mtime_ns:
+                default_model = json.loads(catalog.read_text(encoding="utf-8"))["models"][0]["slug"]
+                command.extend(["-c", "model_catalog_json=" + json.dumps(str(catalog), ensure_ascii=False),
+                                "-c", "model=" + json.dumps(default_model),
+                                "-c", 'model_reasoning_effort="none"'])
         # New releases can reuse a daemon that still holds another account's auth.
         help_result = subprocess.run([executable, "--help"], stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True, check=False)
@@ -551,14 +688,23 @@ def run_codex(root: Path, arguments: List[str]) -> int:
         command.extend(arguments)
         environment = codex_env(shared)
         environment["CODEX_ACCOUNT_SLOT"] = selected
+        if address is not None:
+            environment.pop("CODEX_API_KEY", None)
+            environment.pop("OPENAI_API_KEY", None)
         state = load_state(root)
         state["active"] = selected
         save_state(root, state)
+        write_atomic(runtime_auth, text)
         try:
             return subprocess.run(command, env=environment, check=False).returncode
         finally:
-            # Keep refreshed tokens, including after an interrupted or failed run.
-            if runtime_auth.exists():
+            if address is not None:
+                # Avoid leaving the proxy key as the default credential for plain codex.
+                if previous_auth is None:
+                    runtime_auth.unlink(missing_ok=True)
+                else:
+                    write_atomic(runtime_auth, previous_auth)
+            elif runtime_auth.exists():
                 write_atomic(credential, auth_text(runtime_auth))
 
 
@@ -573,8 +719,12 @@ def parser() -> argparse.ArgumentParser:
     import_command.add_argument("--yes", action="store_true")
     login_command = commands.add_parser("login", help="登录指定账号；默认使用 device-auth")
     login_command.add_argument("slot", type=slot_argument, metavar="账号编号")
-    login_command.add_argument("--device-auth", action="store_true", help="显式选择设备码登录（默认）")
-    login_command.add_argument("--browser-auth", action="store_true", help="改用浏览器 OAuth 登录")
+    login_mode = login_command.add_mutually_exclusive_group()
+    login_mode.add_argument("--device-auth", action="store_true", help="显式选择设备码登录（默认）")
+    login_mode.add_argument("--browser-auth", action="store_true", help="改用浏览器 OAuth 登录")
+    login_mode.add_argument("--base-url", metavar="URL", help="使用 API Key 登录 CLIProxyAPI；从终端或标准输入读取 Key")
+    models_command = commands.add_parser("models", help="刷新代理账号的 Codex 模型目录")
+    models_command.add_argument("slot", nargs="?", type=slot_argument)
     logout_command = commands.add_parser("logout", help="退出指定账号")
     logout_command.add_argument("slot", type=slot_argument, metavar="账号编号")
     status_command = commands.add_parser("status", help="显示登录状态")
@@ -616,9 +766,11 @@ def main(arguments: Optional[List[str]] = None) -> int:
             print("已将凭据导入账号 %s；共用会话目录：%s。" % (args.slot, session_home(root)))
             return 0
         if args.command == "login":
-            if args.device_auth and args.browser_auth:
-                raise SwitcherError("--device-auth 和 --browser-auth 不能同时使用。")
+            if args.base_url is not None:
+                return login_proxy(root, args.slot, args.base_url)
             return login(root, args.slot, not args.browser_auth)
+        if args.command == "models":
+            return refresh_proxy_catalog(root, args.slot or current_slot(root))
         if args.command == "logout":
             return subprocess.run([codex_binary(), "logout"], env=codex_env(account_home(root, args.slot)), check=False).returncode
         if args.command == "status":

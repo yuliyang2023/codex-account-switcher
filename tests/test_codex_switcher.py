@@ -194,6 +194,73 @@ class CodexSwitcherTests(unittest.TestCase):
             self.assertIn("--no-daemon", json.loads((shared / "invocation.json").read_text()))
             self.assertEqual(credential.stat().st_mode & 0o777, 0o600)
 
+    def test_proxy_login_resume_and_switch_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "accounts"
+            shared = Path(directory) / "shared"
+            shared.mkdir()
+            (shared / "config.toml").write_text('# shared configuration\n')
+            oauth = '{"tokens":{"access_token":"official"}}'
+            (shared / "auth.json").write_text(oauth)
+            base_args = ["--root", str(root)]
+            with patch("sys.stdin", io.StringIO("test-proxy-key\n")), redirect_stdout(io.StringIO()):
+                self.assertEqual(module.main(base_args + ["login", "3", "--base-url",
+                                                          "http://127.0.0.1:8317/"]), 0)
+            slot_one = module.account_home(root, "1")
+            (slot_one / "auth.json").write_text(oauth)
+            proxy_credential = module.account_home(root, "3") / "auth.json"
+            self.assertEqual(module.account_slots(root), ["1", "2", "3"])
+            self.assertEqual(proxy_credential.stat().st_mode & 0o777, 0o600)
+            self.assertIn(module.STORE_LINE, proxy_credential.with_name("config.toml").read_text())
+            self.assertEqual(json.loads(proxy_credential.read_text())[module.PROXY_URL_FIELD],
+                             "http://127.0.0.1:8317/v1")
+            with patch.object(module.http.client, "HTTPConnection") as client, \
+                    patch.object(module, "bundled_model_instructions",
+                                 return_value="You are Codex, an agent based on GPT-6. Test instructions."), \
+                    redirect_stdout(io.StringIO()):
+                connection = client.return_value
+                response = connection.getresponse.return_value
+                response.status = 200
+                response.read.return_value = b'{"data":[{"id":"test/model"},{"id":"test/model"}]}'
+                self.assertEqual(module.main(base_args + ["models", "3"]), 0)
+                connection.request.assert_called_once_with(
+                    "GET", "/v1/models", headers={"Authorization": "Bearer test-proxy-key"})
+            catalog = proxy_credential.with_name(module.PROXY_CATALOG_FILE)
+            model_entries = json.loads(catalog.read_text())["models"]
+            self.assertEqual([entry["slug"] for entry in model_entries], ["test/model"])
+            self.assertEqual(model_entries[0]["visibility"], "list")
+            self.assertEqual(model_entries[0]["base_instructions"], "You are Codex, a coding agent. Test instructions.")
+
+            def run(command, **kwargs):
+                if command[-1] == "--help":
+                    return module.subprocess.CompletedProcess(command, 0, stdout="--no-daemon")
+                auth = json.loads((shared / "auth.json").read_text())
+                if kwargs["env"]["CODEX_ACCOUNT_SLOT"] == "3":
+                    self.assertEqual(auth, {"OPENAI_API_KEY": "test-proxy-key"})
+                    self.assertIn('model_provider="openai"', command)
+                    self.assertIn('openai_base_url="http://127.0.0.1:8317/v1"', command)
+                    self.assertIn("model_catalog_json=" + json.dumps(str(catalog.resolve())), command)
+                    self.assertIn('model="test/model"', command)
+                    self.assertEqual(command[-2:], ["resume", "--last"])
+                    self.assertNotIn("CODEX_API_KEY", kwargs["env"])
+                    return module.subprocess.CompletedProcess(command, 7)
+                self.assertEqual(auth, json.loads(oauth))
+                self.assertFalse(any("openai_base_url" in argument for argument in command))
+                self.assertFalse(any("model_catalog_json" in argument for argument in command))
+                return module.subprocess.CompletedProcess(command, 0)
+
+            with patch.dict(os.environ, {"CODEX_SESSION_HOME": str(shared), "CODEX_BIN": "codex",
+                                         "CODEX_API_KEY": "another-key"}), \
+                    patch.object(module.subprocess, "run", side_effect=run), redirect_stdout(io.StringIO()):
+                self.assertEqual(module.main(base_args + ["use", "3"]), 0)
+                self.assertEqual(module.current_slot(root), "3")
+                self.assertEqual(module.main(base_args + ["resume", "3"]), 7)
+                self.assertEqual((shared / "auth.json").read_text(), oauth)
+                self.assertIn(module.PROXY_URL_FIELD, json.loads(proxy_credential.read_text()))
+                self.assertEqual(module.main(base_args + ["use", "1"]), 0)
+                self.assertEqual(module.main(base_args + ["run"]), 0)
+            self.assertEqual((shared / "config.toml").read_text(), '# shared configuration\n')
+
     def test_new_account_cannot_use_credential_directory_as_session_home(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

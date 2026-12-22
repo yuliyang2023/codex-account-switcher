@@ -105,6 +105,24 @@ source "$HOME/.zsh/plugins/codex-account-switcher/codex-account-switcher.plugin.
 
 `login` 和 `import` 自动创建对应编号的凭据目录；`status` 和 `quota` 自动列出全部账号。
 
+## 使用 CLIProxyAPI
+
+可用任意正整数槽位保存代理地址和 API Key。使用已有槽位编号会更新该槽位的凭据。
+
+```bash
+./cxs login 3 --base-url http://127.0.0.1:8317/v1
+./cxs models 3
+./cxs use 3
+./cxs run
+```
+
+按提示输入 API Key，终端不会回显。脚本也支持从标准输入读取 Key。填写支持 Responses API 的基础地址，
+仅填写主机和端口时会自动补上 `/v1`。登录只保存凭据，`models` 才会连接代理读取 OpenAI 格式的模型列表。
+
+启动后用 `/model` 查看代理模型，选中后按 `s` 应用到当前会话。Codex 可能仍显示自定义基础地址的提示。
+代理更新模型或槽位重新登录后，再执行 `./cxs models 3` 并重启 Codex。也可以用
+`./cxs run -- -m <模型 ID>` 指定启动模型。运行和恢复会话时都会应用所选槽位的代理地址及模型目录。
+
 ## 切换并继续原会话
 
 用 `/quit` 退出正在运行的 Codex，在同一个项目目录执行：
@@ -145,6 +163,8 @@ cxs resume 2
 | login 2 --browser-auth | 浏览器登录账号 2 |
 | login 2 | 设备码登录账号 2 |
 | login 3 --browser-auth | 添加并登录账号 3；可使用更多正整数编号 |
+| login 3 --base-url URL | 创建或更新使用 CLIProxyAPI 和 API Key 的槽位 |
+| models 3 | 刷新槽位 3 的代理模型目录 |
 | status | 查看账号状态和邮箱，不显示令牌 |
 | quota | 查询全部账号的额度、邮箱和可用重置的到期时间，依赖 CLI app-server 接口 |
 | quota 3 | 只查询账号 3 的额度 |
@@ -161,7 +181,7 @@ cxs resume 2
 - 凭据槽位默认位于 ~/.codex-switcher/accounts/<账号编号>/auth.json。
 - 会话目录默认 ~/.codex；import 会记录导入来源，保留该目录里的会话和配置。
 - 未 import 时，可设置 CODEX_SESSION_HOME 指定共用会话目录；import 保存的位置优先。
-- 运行时将所选账号凭据原子写入共用目录的 auth.json，退出后保存刷新后的凭据到对应槽位。
+- 运行时将所选账号凭据原子写入共用目录的 auth.json。退出时保存刷新后的 OAuth 凭据，或在 API 模式下恢复运行前的共用凭据。
 - 首次启动前，共用目录原有的 auth.json 备份为 auth.before-switcher.json。
 - 凭据目录权限 700，写入的凭据文件权限 600；不要将凭据上传或提交到 Git。
 - 检测到 CLI 支持 --no-daemon 时，交互启动及 resume/fork 自动加入该选项，避免旧后台账号状态。
@@ -178,5 +198,5 @@ python3 -m unittest discover -s tests -v
 ```
 
 测试使用模拟 Codex 验证凭据刷新、失败退出时保存凭据、会话保留和并发阻止；
-还验证多账号添加、状态和额度列表，以及第三个账号的会话恢复和凭据刷新；
+还验证多账号添加、状态和额度列表，以及代理登录、模型目录、会话恢复和切回 OAuth；
 不调用真实账号或消耗额度。真实跨账号续聊仍需在你的账号上验证。
